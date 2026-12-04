@@ -1,0 +1,13 @@
+{
+  "name": "ue-asset-viewer",
+  "displayName": "UE Asset Viewer",
+  "version": "1.0.0",
+  "description": "Focus Unreal Engine Content Browser when clicking .uasset or .umap links.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "LiuYangArt",
+    "url": "https://github.com/LiuYangArt"
+  },
+  "homepage": "https://github.com/LiuYangArt/ue-asset-viewer",
+  "repository": "https://github.com/LiuYangArt/ue-asset-viewer"
+}

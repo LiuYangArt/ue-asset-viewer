@@ -112,7 +112,7 @@ function applyStructuredState(sc) {
     resourceUri: sc.resourceUri ?? state.resourceUri,
     projectName: sc.projectName ?? state.projectName,
     nodeId: sc.nodeId ?? state.nodeId,
-    asset: sc.asset ?? (sc.status === 'focused' ? state.asset : null),
+    asset: sc.asset ?? (sc.status === 'focused' || sc.status === 'restored' ? state.asset : null),
     candidates: Array.isArray(sc.candidates) ? sc.candidates : state.candidates,
     localCandidates: Array.isArray(sc.localCandidates) ? sc.localCandidates : [],
     editors: Array.isArray(sc.editors) ? sc.editors : state.editors,
@@ -129,6 +129,8 @@ function statusMeta() {
   switch (state.status) {
     case 'focused':
       return { cls: 'ok', text: state.kind === 'folder' ? '已定位到 UE 目录' : '已定位到 UE Content Browser' };
+    case 'restored':
+      return { cls: 'info', text: '已恢复视图（未切 UE）' };
     case 'ambiguous':
       return { cls: 'warn', text: '重名资产，正在匹配…' };
     case 'ambiguous_manual':
@@ -514,7 +516,7 @@ app.ontoolinput = ({ arguments: args }) => {
       } else {
         pendingFallback = { fileName, resUri };
       }
-    }, 300);
+    }, 2500);
   } else if (args?.path) {
     state.filename = args.path;
     state.status = 'loading';

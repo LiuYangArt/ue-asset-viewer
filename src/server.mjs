@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -33,6 +34,88 @@ const __dirname = path.dirname(__filename);
 
 const APP_RESOURCE_URI = 'ui://ue-asset-viewer/viewer.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+function resolveDataDir() {
+  for (let i = 2; i < process.argv.length; i += 1) {
+    const arg = process.argv[i];
+    if (arg.startsWith('--data-dir=')) {
+      const val = arg.slice('--data-dir='.length).trim();
+      if (val) return val;
+    } else if (arg === '--data-dir' && process.argv[i + 1]) {
+      const val = process.argv[i + 1].trim();
+      if (val) return val;
+    }
+  }
+  if (process.env.UE_ASSET_VIEWER_DATA_DIR) {
+    return process.env.UE_ASSET_VIEWER_DATA_DIR;
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'ue-asset-viewer');
+}
+
+const DATA_DIR = resolveDataDir();
+const SESSION_STATE_PATH = path.join(DATA_DIR, 'session-state.json');
+const MAX_TRACKED_CONVERSATIONS = 200;
+const DISABLE_FOREGROUND = process.env.UE_ASSET_VIEWER_NO_FOREGROUND === '1';
+
+function shouldBringToFront(flag = true) {
+  return Boolean(flag) && !DISABLE_FOREGROUND;
+}
+
+// Per-conversation last active file viewer state:
+// conversationId -> { filenameLower, packagePath, folderPath, fsPath, assetClass, isMap, projectName, nodeId, updatedAt }
+const conversationLastAsset = new Map();
+
+function loadConversationState() {
+  try {
+    if (!fs.existsSync(SESSION_STATE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(SESSION_STATE_PATH, 'utf8'));
+    const convs = raw?.conversations;
+    if (!convs || typeof convs !== 'object') return;
+    for (const [convId, entry] of Object.entries(convs)) {
+      if (convId && entry && typeof entry.filenameLower === 'string' && entry.filenameLower) {
+        conversationLastAsset.set(convId, entry);
+      }
+    }
+  } catch {}
+}
+
+function saveConversationState() {
+  try {
+    const entries = Array.from(conversationLastAsset.entries())
+      .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+      .slice(0, MAX_TRACKED_CONVERSATIONS);
+    conversationLastAsset.clear();
+    const conversations = {};
+    for (const [k, v] of entries) {
+      conversationLastAsset.set(k, v);
+      conversations[k] = v;
+    }
+    fs.mkdirSync(path.dirname(SESSION_STATE_PATH), { recursive: true });
+    fs.writeFileSync(SESSION_STATE_PATH, JSON.stringify({ conversations }, null, 2), 'utf8');
+  } catch {}
+}
+
+function getConversationId(request) {
+  return String(request?.params?._meta?.['antigravity.google/conversation_id'] || '').trim();
+}
+
+function recordConversationAsset(conversationId, info) {
+  if (!conversationId || !info?.filenameLower) return;
+  conversationLastAsset.set(conversationId, {
+    filenameLower: String(info.filenameLower).toLowerCase(),
+    packagePath: info.packagePath || '',
+    folderPath: info.folderPath || '',
+    fsPath: info.fsPath || '',
+    assetClass: info.assetClass || '',
+    isMap: Boolean(info.isMap),
+    projectName: info.projectName || '',
+    nodeId: info.nodeId || '',
+    updatedAt: Date.now(),
+  });
+  saveConversationState();
+}
+
+loadConversationState();
 
 // Cache of known UE editors: nodeId -> { nodeId, projectName, projectDir, contentDir, engineContentDir, pluginRoots }
 const editorRootsCache = new Map();
@@ -227,6 +310,125 @@ async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront =
   const msg = `发现 ${allMatches.length} 个同名资产（${cleanName}），正在自动精确匹配或请从列表中选择。`;
   return makeToolResponse(msg, {
     status: 'ambiguous',
+    filename: cleanName,
+    resourceUri: resourceUri || '',
+    candidates: allMatches,
+    message: msg,
+  });
+}
+
+async function handleRestoreFileView(filename, resourceUri, savedEntry = null) {
+  const cleanName = path.basename(String(filename || ''));
+  const editors = await getEditors({ forceRefresh: false });
+
+  if (editors.length === 0) {
+    if (savedEntry?.packagePath) {
+      const msg = `已恢复 ${savedEntry.packagePath} 视图（当前未检测到 UE，未自动切换）。`;
+      return makeToolResponse(msg, {
+        status: 'restored',
+        kind: 'asset',
+        filename: cleanName,
+        resourceUri: resourceUri || '',
+        projectName: savedEntry.projectName || '',
+        nodeId: savedEntry.nodeId || '',
+        asset: {
+          packagePath: savedEntry.packagePath,
+          folderPath: savedEntry.folderPath || '',
+          fsPath: savedEntry.fsPath || '',
+          assetClass: savedEntry.assetClass || (savedEntry.isMap ? 'World' : ''),
+          isMap: Boolean(savedEntry.isMap),
+        },
+        message: msg,
+      });
+    }
+    const localRoots = detectLocalProjectRoots();
+    const localCandidates = localRoots
+      ? findAssetsByFilename(cleanName, localRoots).map((m) => ({
+          projectName: localRoots.projectName,
+          packagePath: m.packagePath,
+          folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
+          fsPath: path.win32.normalize(m.fsPath),
+          size: getFileSizeSafe(m.fsPath),
+          isMap: m.isMap,
+        }))
+      : [];
+    const msg = '未检测到运行中的 Unreal Engine 编辑器（请确认 UE 已打开且已开启 Python Remote Execution）';
+    return makeToolResponse(msg, {
+      status: 'no_ue',
+      filename: cleanName,
+      resourceUri: resourceUri || '',
+      localCandidates,
+      editors: [],
+      message: msg,
+    });
+  }
+
+  const allMatches = [];
+  for (const ed of editors) {
+    const matches = findAssetsByFilename(cleanName, ed);
+    for (const m of matches) {
+      allMatches.push({
+        nodeId: ed.nodeId,
+        projectName: ed.projectName,
+        packagePath: m.packagePath,
+        folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
+        fsPath: path.win32.normalize(m.fsPath),
+        size: getFileSizeSafe(m.fsPath),
+        isMap: m.isMap,
+      });
+    }
+  }
+
+  if (allMatches.length === 0) {
+    const names = editors.map((e) => e.projectName).join(', ');
+    const msg = `在当前打开的 UE 工程（${names}）中未找到 ${cleanName}`;
+    return makeToolResponse(msg, {
+      status: 'not_found',
+      filename: cleanName,
+      resourceUri: resourceUri || '',
+      editors: editors.map((e) => ({ nodeId: e.nodeId, projectName: e.projectName })),
+      message: msg,
+    });
+  }
+
+  let picked = null;
+  if (allMatches.length === 1) {
+    picked = allMatches[0];
+  } else if (savedEntry?.packagePath) {
+    picked =
+      allMatches.find(
+        (m) => m.packagePath === savedEntry.packagePath && (!savedEntry.projectName || m.projectName === savedEntry.projectName),
+      ) ||
+      allMatches.find((m) => m.packagePath === savedEntry.packagePath) ||
+      null;
+  }
+
+  if (picked) {
+    const assetClass =
+      (savedEntry?.packagePath === picked.packagePath && savedEntry?.assetClass) ||
+      (picked.isMap ? 'World' : '');
+    const msg = `已恢复 ${picked.packagePath} 视图（切回会话不自动切到 UE，可点击下方按钮重新 Focus）。`;
+    return makeToolResponse(msg, {
+      status: 'restored',
+      kind: 'asset',
+      filename: cleanName,
+      resourceUri: resourceUri || '',
+      projectName: picked.projectName,
+      nodeId: picked.nodeId,
+      asset: {
+        packagePath: picked.packagePath,
+        folderPath: picked.folderPath,
+        fsPath: picked.fsPath,
+        assetClass,
+        isMap: picked.isMap,
+      },
+      message: msg,
+    });
+  }
+
+  const msg = `发现 ${allMatches.length} 个同名资产（切回会话未自动切到 UE），请从下方选择要定位的一项。`;
+  return makeToolResponse(msg, {
+    status: 'ambiguous_manual',
     filename: cleanName,
     resourceUri: resourceUri || '',
     candidates: allMatches,
@@ -574,17 +776,40 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
+  const convId = getConversationId(request);
 
   try {
     switch (name) {
       case 'view_ue_asset': {
         const file = args?.file || {};
-        return await handleResolveAndFocusFile(file.name, file.resourceUri, { bringToFront: true });
+        const cleanName = path.basename(String(file.name || ''));
+        const cleanLower = cleanName.toLowerCase();
+        const prev = convId ? conversationLastAsset.get(convId) : null;
+        if (convId && cleanLower && prev && prev.filenameLower === cleanLower) {
+          return await handleRestoreFileView(cleanName, file.resourceUri, prev);
+        }
+        const result = await handleResolveAndFocusFile(cleanName, file.resourceUri, {
+          bringToFront: shouldBringToFront(true),
+        });
+        if (convId && cleanLower) {
+          const sc = result?.structuredContent || {};
+          recordConversationAsset(convId, {
+            filenameLower: cleanLower,
+            packagePath: sc.asset?.packagePath || '',
+            folderPath: sc.asset?.folderPath || '',
+            fsPath: sc.asset?.fsPath || '',
+            assetClass: sc.asset?.assetClass || '',
+            isMap: Boolean(sc.asset?.isMap),
+            projectName: sc.projectName || '',
+            nodeId: sc.nodeId || '',
+          });
+        }
+        return result;
       }
 
       case 'ue_focus_path': {
         return await handleJumpPath(args?.path || '', {
-          bringToFront: args?.bringToFront !== false,
+          bringToFront: shouldBringToFront(args?.bringToFront !== false),
         });
       }
 
@@ -604,7 +829,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           projectName = editorRootsCache.get(nodeId)?.projectName || '';
         }
         const { res, nodeId: activeNodeId, projectName: activeProject } = await focusPathWithRetry(nodeId, packagePath, {
-          bringToFront: Boolean(args?.bringToFront),
+          bringToFront: shouldBringToFront(Boolean(args?.bringToFront)),
           projectName,
         });
         if (!res.ok) {
@@ -613,6 +838,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const proj = activeProject || projectName;
         const roots = editorRootsCache.get(activeNodeId);
         const fsPath = resolveDiskPathForUePath(res.packagePath || packagePath, roots) || '';
+        const isMap = res.assetClass === 'World' || fsPath.toLowerCase().endsWith('.umap');
+        const resolvedPkg = res.packagePath || packagePath;
+        const resolvedFolder = res.folderPath || packagePath;
+        const resolvedClass = res.assetClass || '';
+        if (convId) {
+          const existing = conversationLastAsset.get(convId);
+          const diskBaseLower = fsPath ? path.basename(fsPath).toLowerCase() : '';
+          const pkgBase = resolvedPkg.split('/').pop() || '';
+          const inferredLower = diskBaseLower || (pkgBase ? `${pkgBase.toLowerCase()}${isMap ? '.umap' : '.uasset'}` : '');
+          if (inferredLower && (!existing || existing.filenameLower === inferredLower || diskBaseLower.endsWith('.uasset') || diskBaseLower.endsWith('.umap'))) {
+            recordConversationAsset(convId, {
+              filenameLower: existing?.filenameLower === inferredLower ? existing.filenameLower : inferredLower,
+              packagePath: resolvedPkg,
+              folderPath: resolvedFolder,
+              fsPath,
+              assetClass: resolvedClass,
+              isMap,
+              projectName: proj,
+              nodeId: activeNodeId,
+            });
+          }
+        }
         const msg = `已在 UE${proj ? `（${proj}）` : ''} Content Browser 中定位：${res.packagePath}`;
         return makeToolResponse(msg, {
           status: 'focused',
@@ -620,11 +867,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           nodeId: activeNodeId,
           projectName: proj,
           asset: {
-            packagePath: res.packagePath || packagePath,
-            folderPath: res.folderPath || packagePath,
+            packagePath: resolvedPkg,
+            folderPath: resolvedFolder,
             fsPath,
-            assetClass: res.assetClass || '',
-            isMap: res.assetClass === 'World' || fsPath.toLowerCase().endsWith('.umap'),
+            assetClass: resolvedClass,
+            isMap,
           },
           message: msg,
         });
@@ -645,7 +892,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         } else {
           projectName = editorRootsCache.get(nodeId)?.projectName || '';
         }
-        const res = await focusFolder(nodeId, folderPath, { bringToFront: Boolean(args?.bringToFront) });
+        const res = await focusFolder(nodeId, folderPath, { bringToFront: shouldBringToFront(Boolean(args?.bringToFront)) });
         if (!res.ok) {
           return makeToolResponse(res.error || '目录定位失败', { status: 'error', message: res.error || '目录定位失败' });
         }
@@ -709,7 +956,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         if (exactMatches.length === 1) {
           const m = exactMatches[0];
-          const res = await focusPath(m.nodeId, m.packagePath, { bringToFront: args?.bringToFront !== false });
+          const res = await focusPath(m.nodeId, m.packagePath, {
+            bringToFront: shouldBringToFront(args?.bringToFront !== false),
+          });
+          if (res.ok && convId && filename) {
+            recordConversationAsset(convId, {
+              filenameLower: filename.toLowerCase(),
+              packagePath: res.packagePath || m.packagePath,
+              folderPath: res.folderPath || m.folderPath,
+              fsPath: m.fsPath,
+              assetClass: res.assetClass || (m.isMap ? 'World' : ''),
+              isMap: m.isMap || res.assetClass === 'World',
+              projectName: m.projectName,
+              nodeId: m.nodeId,
+            });
+          }
           const msg = res.ok
             ? `已通过内容哈希精确匹配并定位：${m.packagePath}`
             : res.error || '定位失败';
@@ -744,13 +1005,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'ue_jump_input': {
         return await handleJumpPath(args?.inputPath || '', {
           nodeId: String(args?.nodeId || ''),
-          bringToFront: args?.bringToFront !== false,
+          bringToFront: shouldBringToFront(args?.bringToFront !== false),
         });
       }
 
       case 'ue_retry_file': {
         return await handleResolveAndFocusFile(args?.filename || '', args?.resourceUri || '', {
-          bringToFront: true,
+          bringToFront: shouldBringToFront(true),
           forceRefresh: true,
         });
       }

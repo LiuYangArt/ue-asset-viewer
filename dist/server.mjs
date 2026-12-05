@@ -7253,6 +7253,7 @@ var require_dist = __commonJS({
 
 // src/server.mjs
 import fs2 from "node:fs";
+import os from "node:os";
 import path2 from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -15115,6 +15116,77 @@ var __filename = fileURLToPath(import.meta.url);
 var __dirname = path2.dirname(__filename);
 var APP_RESOURCE_URI = "ui://ue-asset-viewer/viewer.html";
 var APP_MIME_TYPE = "text/html;profile=mcp-app";
+function resolveDataDir() {
+  for (let i = 2; i < process.argv.length; i += 1) {
+    const arg = process.argv[i];
+    if (arg.startsWith("--data-dir=")) {
+      const val = arg.slice("--data-dir=".length).trim();
+      if (val) return val;
+    } else if (arg === "--data-dir" && process.argv[i + 1]) {
+      const val = process.argv[i + 1].trim();
+      if (val) return val;
+    }
+  }
+  if (process.env.UE_ASSET_VIEWER_DATA_DIR) {
+    return process.env.UE_ASSET_VIEWER_DATA_DIR;
+  }
+  return path2.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "ue-asset-viewer");
+}
+var DATA_DIR = resolveDataDir();
+var SESSION_STATE_PATH = path2.join(DATA_DIR, "session-state.json");
+var MAX_TRACKED_CONVERSATIONS = 200;
+var DISABLE_FOREGROUND = process.env.UE_ASSET_VIEWER_NO_FOREGROUND === "1";
+function shouldBringToFront(flag = true) {
+  return Boolean(flag) && !DISABLE_FOREGROUND;
+}
+var conversationLastAsset = /* @__PURE__ */ new Map();
+function loadConversationState() {
+  try {
+    if (!fs2.existsSync(SESSION_STATE_PATH)) return;
+    const raw = JSON.parse(fs2.readFileSync(SESSION_STATE_PATH, "utf8"));
+    const convs = raw?.conversations;
+    if (!convs || typeof convs !== "object") return;
+    for (const [convId, entry] of Object.entries(convs)) {
+      if (convId && entry && typeof entry.filenameLower === "string" && entry.filenameLower) {
+        conversationLastAsset.set(convId, entry);
+      }
+    }
+  } catch {
+  }
+}
+function saveConversationState() {
+  try {
+    const entries = Array.from(conversationLastAsset.entries()).sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0)).slice(0, MAX_TRACKED_CONVERSATIONS);
+    conversationLastAsset.clear();
+    const conversations = {};
+    for (const [k, v] of entries) {
+      conversationLastAsset.set(k, v);
+      conversations[k] = v;
+    }
+    fs2.mkdirSync(path2.dirname(SESSION_STATE_PATH), { recursive: true });
+    fs2.writeFileSync(SESSION_STATE_PATH, JSON.stringify({ conversations }, null, 2), "utf8");
+  } catch {
+  }
+}
+function getConversationId(request) {
+  return String(request?.params?._meta?.["antigravity.google/conversation_id"] || "").trim();
+}
+function recordConversationAsset(conversationId, info) {
+  if (!conversationId || !info?.filenameLower) return;
+  conversationLastAsset.set(conversationId, {
+    filenameLower: String(info.filenameLower).toLowerCase(),
+    packagePath: info.packagePath || "",
+    folderPath: info.folderPath || "",
+    fsPath: info.fsPath || "",
+    assetClass: info.assetClass || "",
+    isMap: Boolean(info.isMap),
+    projectName: info.projectName || "",
+    nodeId: info.nodeId || "",
+    updatedAt: Date.now()
+  });
+  saveConversationState();
+}
+loadConversationState();
 var editorRootsCache = /* @__PURE__ */ new Map();
 var cachedEditors = [];
 var editorsCachedAt = 0;
@@ -15294,6 +15366,111 @@ async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront =
   const msg = `\u53D1\u73B0 ${allMatches.length} \u4E2A\u540C\u540D\u8D44\u4EA7\uFF08${cleanName}\uFF09\uFF0C\u6B63\u5728\u81EA\u52A8\u7CBE\u786E\u5339\u914D\u6216\u8BF7\u4ECE\u5217\u8868\u4E2D\u9009\u62E9\u3002`;
   return makeToolResponse(msg, {
     status: "ambiguous",
+    filename: cleanName,
+    resourceUri: resourceUri || "",
+    candidates: allMatches,
+    message: msg
+  });
+}
+async function handleRestoreFileView(filename, resourceUri, savedEntry = null) {
+  const cleanName = path2.basename(String(filename || ""));
+  const editors = await getEditors({ forceRefresh: false });
+  if (editors.length === 0) {
+    if (savedEntry?.packagePath) {
+      const msg3 = `\u5DF2\u6062\u590D ${savedEntry.packagePath} \u89C6\u56FE\uFF08\u5F53\u524D\u672A\u68C0\u6D4B\u5230 UE\uFF0C\u672A\u81EA\u52A8\u5207\u6362\uFF09\u3002`;
+      return makeToolResponse(msg3, {
+        status: "restored",
+        kind: "asset",
+        filename: cleanName,
+        resourceUri: resourceUri || "",
+        projectName: savedEntry.projectName || "",
+        nodeId: savedEntry.nodeId || "",
+        asset: {
+          packagePath: savedEntry.packagePath,
+          folderPath: savedEntry.folderPath || "",
+          fsPath: savedEntry.fsPath || "",
+          assetClass: savedEntry.assetClass || (savedEntry.isMap ? "World" : ""),
+          isMap: Boolean(savedEntry.isMap)
+        },
+        message: msg3
+      });
+    }
+    const localRoots = detectLocalProjectRoots();
+    const localCandidates = localRoots ? findAssetsByFilename(cleanName, localRoots).map((m) => ({
+      projectName: localRoots.projectName,
+      packagePath: m.packagePath,
+      folderPath: m.packagePath.includes("/") ? m.packagePath.slice(0, m.packagePath.lastIndexOf("/")) : "/Game",
+      fsPath: path2.win32.normalize(m.fsPath),
+      size: getFileSizeSafe(m.fsPath),
+      isMap: m.isMap
+    })) : [];
+    const msg2 = "\u672A\u68C0\u6D4B\u5230\u8FD0\u884C\u4E2D\u7684 Unreal Engine \u7F16\u8F91\u5668\uFF08\u8BF7\u786E\u8BA4 UE \u5DF2\u6253\u5F00\u4E14\u5DF2\u5F00\u542F Python Remote Execution\uFF09";
+    return makeToolResponse(msg2, {
+      status: "no_ue",
+      filename: cleanName,
+      resourceUri: resourceUri || "",
+      localCandidates,
+      editors: [],
+      message: msg2
+    });
+  }
+  const allMatches = [];
+  for (const ed of editors) {
+    const matches = findAssetsByFilename(cleanName, ed);
+    for (const m of matches) {
+      allMatches.push({
+        nodeId: ed.nodeId,
+        projectName: ed.projectName,
+        packagePath: m.packagePath,
+        folderPath: m.packagePath.includes("/") ? m.packagePath.slice(0, m.packagePath.lastIndexOf("/")) : "/Game",
+        fsPath: path2.win32.normalize(m.fsPath),
+        size: getFileSizeSafe(m.fsPath),
+        isMap: m.isMap
+      });
+    }
+  }
+  if (allMatches.length === 0) {
+    const names = editors.map((e) => e.projectName).join(", ");
+    const msg2 = `\u5728\u5F53\u524D\u6253\u5F00\u7684 UE \u5DE5\u7A0B\uFF08${names}\uFF09\u4E2D\u672A\u627E\u5230 ${cleanName}`;
+    return makeToolResponse(msg2, {
+      status: "not_found",
+      filename: cleanName,
+      resourceUri: resourceUri || "",
+      editors: editors.map((e) => ({ nodeId: e.nodeId, projectName: e.projectName })),
+      message: msg2
+    });
+  }
+  let picked = null;
+  if (allMatches.length === 1) {
+    picked = allMatches[0];
+  } else if (savedEntry?.packagePath) {
+    picked = allMatches.find(
+      (m) => m.packagePath === savedEntry.packagePath && (!savedEntry.projectName || m.projectName === savedEntry.projectName)
+    ) || allMatches.find((m) => m.packagePath === savedEntry.packagePath) || null;
+  }
+  if (picked) {
+    const assetClass = savedEntry?.packagePath === picked.packagePath && savedEntry?.assetClass || (picked.isMap ? "World" : "");
+    const msg2 = `\u5DF2\u6062\u590D ${picked.packagePath} \u89C6\u56FE\uFF08\u5207\u56DE\u4F1A\u8BDD\u4E0D\u81EA\u52A8\u5207\u5230 UE\uFF0C\u53EF\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u91CD\u65B0 Focus\uFF09\u3002`;
+    return makeToolResponse(msg2, {
+      status: "restored",
+      kind: "asset",
+      filename: cleanName,
+      resourceUri: resourceUri || "",
+      projectName: picked.projectName,
+      nodeId: picked.nodeId,
+      asset: {
+        packagePath: picked.packagePath,
+        folderPath: picked.folderPath,
+        fsPath: picked.fsPath,
+        assetClass,
+        isMap: picked.isMap
+      },
+      message: msg2
+    });
+  }
+  const msg = `\u53D1\u73B0 ${allMatches.length} \u4E2A\u540C\u540D\u8D44\u4EA7\uFF08\u5207\u56DE\u4F1A\u8BDD\u672A\u81EA\u52A8\u5207\u5230 UE\uFF09\uFF0C\u8BF7\u4ECE\u4E0B\u65B9\u9009\u62E9\u8981\u5B9A\u4F4D\u7684\u4E00\u9879\u3002`;
+  return makeToolResponse(msg, {
+    status: "ambiguous_manual",
     filename: cleanName,
     resourceUri: resourceUri || "",
     candidates: allMatches,
@@ -15623,15 +15800,38 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 }));
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
+  const convId = getConversationId(request);
   try {
     switch (name) {
       case "view_ue_asset": {
         const file = args?.file || {};
-        return await handleResolveAndFocusFile(file.name, file.resourceUri, { bringToFront: true });
+        const cleanName = path2.basename(String(file.name || ""));
+        const cleanLower = cleanName.toLowerCase();
+        const prev = convId ? conversationLastAsset.get(convId) : null;
+        if (convId && cleanLower && prev && prev.filenameLower === cleanLower) {
+          return await handleRestoreFileView(cleanName, file.resourceUri, prev);
+        }
+        const result = await handleResolveAndFocusFile(cleanName, file.resourceUri, {
+          bringToFront: shouldBringToFront(true)
+        });
+        if (convId && cleanLower) {
+          const sc = result?.structuredContent || {};
+          recordConversationAsset(convId, {
+            filenameLower: cleanLower,
+            packagePath: sc.asset?.packagePath || "",
+            folderPath: sc.asset?.folderPath || "",
+            fsPath: sc.asset?.fsPath || "",
+            assetClass: sc.asset?.assetClass || "",
+            isMap: Boolean(sc.asset?.isMap),
+            projectName: sc.projectName || "",
+            nodeId: sc.nodeId || ""
+          });
+        }
+        return result;
       }
       case "ue_focus_path": {
         return await handleJumpPath(args?.path || "", {
-          bringToFront: args?.bringToFront !== false
+          bringToFront: shouldBringToFront(args?.bringToFront !== false)
         });
       }
       case "ue_focus_asset": {
@@ -15650,7 +15850,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           projectName = editorRootsCache.get(nodeId)?.projectName || "";
         }
         const { res, nodeId: activeNodeId, projectName: activeProject } = await focusPathWithRetry(nodeId, packagePath, {
-          bringToFront: Boolean(args?.bringToFront),
+          bringToFront: shouldBringToFront(Boolean(args?.bringToFront)),
           projectName
         });
         if (!res.ok) {
@@ -15659,6 +15859,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const proj = activeProject || projectName;
         const roots = editorRootsCache.get(activeNodeId);
         const fsPath = resolveDiskPathForUePath(res.packagePath || packagePath, roots) || "";
+        const isMap = res.assetClass === "World" || fsPath.toLowerCase().endsWith(".umap");
+        const resolvedPkg = res.packagePath || packagePath;
+        const resolvedFolder = res.folderPath || packagePath;
+        const resolvedClass = res.assetClass || "";
+        if (convId) {
+          const existing = conversationLastAsset.get(convId);
+          const diskBaseLower = fsPath ? path2.basename(fsPath).toLowerCase() : "";
+          const pkgBase = resolvedPkg.split("/").pop() || "";
+          const inferredLower = diskBaseLower || (pkgBase ? `${pkgBase.toLowerCase()}${isMap ? ".umap" : ".uasset"}` : "");
+          if (inferredLower && (!existing || existing.filenameLower === inferredLower || diskBaseLower.endsWith(".uasset") || diskBaseLower.endsWith(".umap"))) {
+            recordConversationAsset(convId, {
+              filenameLower: existing?.filenameLower === inferredLower ? existing.filenameLower : inferredLower,
+              packagePath: resolvedPkg,
+              folderPath: resolvedFolder,
+              fsPath,
+              assetClass: resolvedClass,
+              isMap,
+              projectName: proj,
+              nodeId: activeNodeId
+            });
+          }
+        }
         const msg = `\u5DF2\u5728 UE${proj ? `\uFF08${proj}\uFF09` : ""} Content Browser \u4E2D\u5B9A\u4F4D\uFF1A${res.packagePath}`;
         return makeToolResponse(msg, {
           status: "focused",
@@ -15666,11 +15888,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           nodeId: activeNodeId,
           projectName: proj,
           asset: {
-            packagePath: res.packagePath || packagePath,
-            folderPath: res.folderPath || packagePath,
+            packagePath: resolvedPkg,
+            folderPath: resolvedFolder,
             fsPath,
-            assetClass: res.assetClass || "",
-            isMap: res.assetClass === "World" || fsPath.toLowerCase().endsWith(".umap")
+            assetClass: resolvedClass,
+            isMap
           },
           message: msg
         });
@@ -15690,7 +15912,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         } else {
           projectName = editorRootsCache.get(nodeId)?.projectName || "";
         }
-        const res = await focusFolder(nodeId, folderPath, { bringToFront: Boolean(args?.bringToFront) });
+        const res = await focusFolder(nodeId, folderPath, { bringToFront: shouldBringToFront(Boolean(args?.bringToFront)) });
         if (!res.ok) {
           return makeToolResponse(res.error || "\u76EE\u5F55\u5B9A\u4F4D\u5931\u8D25", { status: "error", message: res.error || "\u76EE\u5F55\u5B9A\u4F4D\u5931\u8D25" });
         }
@@ -15753,7 +15975,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         if (exactMatches.length === 1) {
           const m = exactMatches[0];
-          const res = await focusPath(m.nodeId, m.packagePath, { bringToFront: args?.bringToFront !== false });
+          const res = await focusPath(m.nodeId, m.packagePath, {
+            bringToFront: shouldBringToFront(args?.bringToFront !== false)
+          });
+          if (res.ok && convId && filename) {
+            recordConversationAsset(convId, {
+              filenameLower: filename.toLowerCase(),
+              packagePath: res.packagePath || m.packagePath,
+              folderPath: res.folderPath || m.folderPath,
+              fsPath: m.fsPath,
+              assetClass: res.assetClass || (m.isMap ? "World" : ""),
+              isMap: m.isMap || res.assetClass === "World",
+              projectName: m.projectName,
+              nodeId: m.nodeId
+            });
+          }
           const msg2 = res.ok ? `\u5DF2\u901A\u8FC7\u5185\u5BB9\u54C8\u5E0C\u7CBE\u786E\u5339\u914D\u5E76\u5B9A\u4F4D\uFF1A${m.packagePath}` : res.error || "\u5B9A\u4F4D\u5931\u8D25";
           return makeToolResponse(msg2, {
             status: res.ok ? "focused" : "error",
@@ -15782,12 +16018,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "ue_jump_input": {
         return await handleJumpPath(args?.inputPath || "", {
           nodeId: String(args?.nodeId || ""),
-          bringToFront: args?.bringToFront !== false
+          bringToFront: shouldBringToFront(args?.bringToFront !== false)
         });
       }
       case "ue_retry_file": {
         return await handleResolveAndFocusFile(args?.filename || "", args?.resourceUri || "", {
-          bringToFront: true,
+          bringToFront: shouldBringToFront(true),
           forceRefresh: true
         });
       }

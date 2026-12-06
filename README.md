@@ -38,18 +38,18 @@
 
 - **Windows（PowerShell）**：
   ```powershell
-  git clone https://github.com/LiuYangArt/ue-asset-viewer.git "$env:USERPROFILE\.gemini\config\plugins\ue-asset-viewer"
+  git clone https://github.com/LiuYangArt/agy-ue-asset-viewer.git "$env:USERPROFILE\.gemini\config\plugins\ue-asset-viewer"
   ```
 - **macOS / Linux**：
   ```bash
-  git clone https://github.com/LiuYangArt/ue-asset-viewer.git ~/.gemini/config/plugins/ue-asset-viewer
+  git clone https://github.com/LiuYangArt/agy-ue-asset-viewer.git ~/.gemini/config/plugins/ue-asset-viewer
   ```
 
 ### 方式二：使用 `agy` CLI 安装
 
 ```bash
-git clone https://github.com/LiuYangArt/ue-asset-viewer.git
-agy plugin install ./ue-asset-viewer
+git clone https://github.com/LiuYangArt/agy-ue-asset-viewer.git
+agy plugin install ./agy-ue-asset-viewer
 ```
 
 ### 启用与生效
